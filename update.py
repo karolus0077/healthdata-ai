@@ -95,6 +95,84 @@ def gus_population(now, level):
  print('GUS',level,'jednostki:',len(seen),'obserwacje:',len(rows),flush=True)
  return rows
 
+# 4.0.2 — NFZ JGP, pilot. Dokumentacja: https://api.nfz.gov.pl/app-stat-api-jgp/
+NFZ_BASE='https://api.nfz.gov.pl/app-stat-api-jgp/'
+NFZ_PRODUCTS={'5.51.01.0001045':'A45','5.51.01.0001048':'A48','5.51.01.0001049':'A49'}
+NFZ_FIELDS={'number-of-hospitalizations':('Liczba hospitalizacji','hospitalizacje'),'number-of-patients':('Liczba pacjentów','osoby'),'duration-of-hospitalization-mediana':('Mediana czasu hospitalizacji','dni')}
+
+def nfz_request(resource, params):
+ url=NFZ_BASE+resource+'?'+urllib.parse.urlencode({'api-version':'1.1','format':'json',**params})
+ time.sleep(0.35)
+ payload=get(url)
+ if not isinstance(payload,dict) or payload.get('errors') or not isinstance(payload.get('data'),(list,dict)):
+  raise ValueError('NFZ: nieprawidłowa odpowiedź: '+str(payload)[:180])
+ data=payload['data']; return payload, data if isinstance(data,list) else [data], url
+
+def nfz_date(payload,now):
+ raw=payload.get('meta',{}).get('date-modified')
+ if not isinstance(raw,str): raise ValueError('NFZ: brak meta.date-modified; nie zastępuję datą pobrania')
+ date=datetime.date.fromisoformat(raw[:10])
+ if date>datetime.date.fromisoformat(now[:10]): raise ValueError('NFZ: przyszła data modyfikacji')
+ return raw
+
+def nfz_index(product):
+ # Parametry wyszukiwania mogą zależeć od wersji API. Akceptujemy wyłącznie dokładny kod produktu.
+ errors=[]
+ for params in ({'product-code':product,'catalog':'1a'},{'code':product,'catalog':'1a'},{'benefit':product,'catalog':'1a'}):
+  try:
+   payload,items,_=nfz_request('index-of-tables',params)
+   matched=[x['attributes'] for x in items if x.get('attributes',{}).get('product-code')==product]
+   if len(matched)==1: return matched[0]
+   errors.append('brak jednoznacznego kodu w odpowiedzi')
+  except Exception as e: errors.append(str(e)[:120])
+ raise ValueError('NFZ: indeks '+product+': '+'; '.join(errors))
+
+def nfz_decode(payload, product, year, now, url, expected_id):
+ updated=nfz_date(payload,now); data=payload['data']; data=data if isinstance(data,list) else [data]
+ if len(data)!=1: raise ValueError('NFZ: niejednoznaczna tabela')
+ obj=data[0]; a=obj['attributes']
+ if str(obj.get('id'))!=str(expected_id) or str(a.get('code'))!=product or int(a['year'])!=year:
+  raise ValueError('NFZ: niezgodny identyfikator, produkt lub rok')
+ name=str(a['name']).strip()
+ if not name: raise ValueError('NFZ: brak nazwy świadczenia')
+ # Tylko krajowy wiersz ogółem. Nie sumujemy oddziałów ani typów szpitali.
+ totals=[v for v in a['data'] if v.get('branch') in (None,'') and v.get('hospital-types') in (None,'')]
+ if len(totals)!=1: raise ValueError('NFZ: brak jednoznacznego wiersza krajowego')
+ rows=[]
+ for field,(label,unit) in NFZ_FIELDS.items():
+  v=totals[0].get(field)
+  if v is None: continue
+  if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0: raise ValueError('NFZ: nieprawidłowa wartość '+field)
+  if field in ('number-of-hospitalizations','number-of-patients') and int(v)!=v: raise ValueError('NFZ: liczba niecałkowita')
+  rows.append(dict(code='NFZ:JGP:'+product+':'+field,name='NFZ '+NFZ_PRODUCTS[product]+' — '+label,unit=unit,category='System ochrony zdrowia',country='Polska',year=year,value=v,source='NFZ',url=url,updated=updated,fetched=now,flag='',method='Źródło: https://api.nfz.gov.pl/ ; JGP '+product+' — '+name+'; pełny rok, krajowy wiersz ogółem; wartości bez zmian. Data aktualizacji zasobu: meta.date-modified. Nie jest to liczba wszystkich zachorowań ani wszystkich hospitalizacji w Polsce.'))
+ return rows
+
+def nfz_product(now,product):
+ index=nfz_index(product); rows=[]; seen=set(); issues=[]
+ for y in sorted(index['years'],key=lambda x:int(x['year']),reverse=True):
+  year=int(y['year'])
+  if not 2019<=year<int(now[:4]): continue
+  # Wyłącznie tables roczne, nigdy periods (niepełne lata).
+  candidates=[]
+  for table in y.get('tables',[]):
+   a=table.get('attributes',{}); extra=a.get('additional-infromation',a.get('additional-information',{})) or {}
+   if str(a.get('resource-name','')).strip('/').lower()!='basic-data': continue
+   if any(extra.get(k) is True for k in ('divided-by-branches','divided-by-hospital-types','divided-by-products')): continue
+   candidates.append(table)
+  if not candidates: continue
+  if len(candidates)!=1 or year in seen:
+   issues.append(str(year)+': niejednoznaczna tabela'); continue
+  seen.add(year); ident=str(candidates[0]['id'])
+  try:
+   payload,_,url=nfz_request('basic-data/'+urllib.parse.quote(ident,safe=''),{})
+   part=nfz_decode(payload,product,year,now,url,ident)
+   if not part: raise ValueError('brak wartości')
+   rows.extend(part)
+  except Exception as e: issues.append(str(year)+': '+str(e)[:130])
+ if issues: raise ValueError('NFZ: '+ '; '.join(issues))
+ if not rows: raise ValueError('NFZ: brak rocznych tabel krajowych z metadanymi')
+ return rows
+
 def main():
  now=datetime.datetime.now(datetime.timezone.utc).isoformat(); rows=[]; logs=[]
  def run(code,fn):
@@ -110,10 +188,21 @@ def main():
   code='ESTAT:ilc_hch10:'+bmi
   run(code,lambda: euro(now,'ilc_hch10',{'sex':'T','freq':'A','unit':'PC','age':'Y_GE18','isced11':'TOTAL','bmi':bmi},name=name,unit='%',category='Otyłość',series_code=code))
  for level in (2,5): run(f'GUS:72305:L{level}',lambda: gus_population(now,level))
+ for product in NFZ_PRODUCTS:
+  try:
+   nfz_rows=nfz_product(now,product)
+  except Exception as exc:
+   for field in NFZ_FIELDS:
+    code='NFZ:JGP:'+product+':'+field
+    logs.append(dict(code=code,status='BŁĄD',count=0,message=str(exc)[:250])); print(code,'BŁĄD',str(exc),flush=True)
+  else:
+   for field in NFZ_FIELDS:
+    code='NFZ:JGP:'+product+':'+field
+    run(code,lambda code=code:[r for r in nfz_rows if r['code']==code])
  if any(x['status']!='OK' for x in logs[:7]): raise RuntimeError('Import podstawowy niepełny; zachowano poprzednią publikację')
  rows.sort(key=lambda r:(r['code'],r['country'],r['year']))
  reports=[]
- for code in sorted({r['code'] for r in rows}):
+ for code in sorted({r['code'] for r in rows if r['source']!='NFZ'}):
   group=[r for r in rows if r['code']==code]
   for year in sorted({r['year'] for r in group},reverse=True):
    a=sorted((r for r in group if r['year']==year),key=lambda r:r['value']); lo,hi=a[0],a[-1]
