@@ -52,6 +52,34 @@ def euro(now,dataset='demo_mlexpec',filters=None,geo=None,name='Oczekiwana dług
   rows.append(dict(code=series_code or 'ESTAT:'+dataset,name=name,unit=unit,category=category,country=geo[a['geo']],year=int(a['time']),value=v,source='Eurostat',url=url,updated=updated,fetched=now,flag=flag,method=('Eurostat EU-SILC; BMI na podstawie deklaracji respondentów; ' if dataset=='ilc_hch10' else 'Eurostat; ')+'filtry: '+', '.join(k+'='+v for k,v in filters.items())+'; flagi jakości zachowane. Geografia: '+('NUTS 2' if dataset=='demo_r_mlifexp' else 'kraje')))
  return rows
 
+def gus_population(now, level):
+ # BDL: ludność ogółem, zmienna 72305; poziomy nie są mieszane.
+ base='https://bdl.stat.gov.pl/api/v1/'
+ meta=get(base+'variables/72305?format=json&lang=pl')
+ updated=datetime.date.fromisoformat(str(meta['lastUpdate'])[:10]).isoformat()
+ label={2:'województwa',5:'powiaty'}[level]
+ url=base+'data/by-variable/72305?'+urllib.parse.urlencode([('format','json'),('lang','pl'),('unit-level',level),('page-size',100)]+[('year',y) for y in range(2015,datetime.date.today().year+1)])
+ rows=[]; seen=set(); page=0; total=0
+ while True:
+  if page>=20: raise ValueError('Przekroczono limit stron BDL')
+  time.sleep(0.35)
+  payload=get(url+'&page='+str(page)); items=payload['results']
+  if not items: break
+  for area in items:
+   ident=str(area['id']); name=str(area['name']).strip()
+   if not name or not ident or ident in seen: raise ValueError('Nieprawidłowa lub powtórzona jednostka BDL')
+   seen.add(ident)
+   for obs in area['values']:
+    v=obs.get('val'); attr=str(obs.get('attrId',''))
+    if attr!='1' or v is None: continue
+    if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0: raise ValueError('Nieprawidłowa liczba ludności')
+    rows.append(dict(code=f'GUS:72305:L{level}',name=f'Ludność ogółem — {label}',unit='osoby',category='Demografia',country=name+' ['+ident+']',year=int(obs['year']),value=v,source='GUS',url=url,updated=updated,fetched=now,flag='BDL attrId=1',method='GUS BDL, zmienna 72305, ludność ogółem wg grup wieku i płci, stan na 31 XII; poziom '+str(level)+'; tylko obserwacje z atrybutem 1; CC BY 4.0. Data aktualizacji zmiennej.'))
+  total=int(payload['totalRecords'])
+  if len(seen)>=total: break
+  page+=1
+ if len(seen)!=total: raise ValueError('Niepełna paginacja BDL')
+ return rows
+
 def main():
  now=datetime.datetime.now(datetime.timezone.utc).isoformat(); rows=[]; logs=[]
  def run(code,fn):
@@ -66,6 +94,7 @@ def main():
  for bmi,name in [('BMI_GE25','Nadwaga łącznie z otyłością (BMI ≥ 25), osoby 18+ — EU-SILC'),('BMI_GE30','Otyłość (BMI ≥ 30), osoby 18+ — EU-SILC')]:
   code='ESTAT:ilc_hch10:'+bmi
   run(code,lambda: euro(now,'ilc_hch10',{'sex':'T','freq':'A','unit':'PC','age':'Y_GE18','isced11':'TOTAL','bmi':bmi},name=name,unit='%',category='Otyłość',series_code=code))
+ for level in (2,5): run(f'GUS:72305:L{level}',lambda: gus_population(now,level))
  if any(x['status']!='OK' for x in logs[:7]): raise RuntimeError('Import podstawowy niepełny; zachowano poprzednią publikację')
  rows.sort(key=lambda r:(r['code'],r['country'],r['year']))
  reports=[]
