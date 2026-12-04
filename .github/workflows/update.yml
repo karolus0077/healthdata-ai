@@ -5,7 +5,7 @@ on:
   push:
     branches:
       - main
-      - upgrade-v3
+      - upgrade-v4
   schedule:
     - cron: '23 5 * * *'
 
