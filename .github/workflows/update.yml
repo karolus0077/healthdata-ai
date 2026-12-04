@@ -1,33 +1,93 @@
 name: Aktualizacja HealthData AI
+
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
+      - upgrade-v3
   schedule:
     - cron: '23 5 * * *'
+
 permissions:
   contents: read
-  pages: write
-  id-token: write
+
 concurrency:
-  group: healthdata-pages
+  group: healthdata-${{ github.ref }}
   cancel-in-progress: false
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    timeout-minutes: 30
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python update.py
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+
+      - name: Sprawdzenie kodu Python
+        run: python -m py_compile update.py
+
+      - name: Pobieranie danych zdrowotnych
+        run: python update.py
+
+      - name: Kontrola danych
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          assert Path("site/index.html").is_file()
+          assert Path("site/data.csv").is_file()
+
+          data = json.loads(
+              Path("site/data.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+
+          assert data["rows"], "Brak danych"
+
+          for row in data["rows"]:
+              for key in ("source", "unit", "year",
+                          "updated", "url"):
+                  assert row.get(key), key
+
+          print("Liczba obserwacji:", len(data["rows"]))
+          print("Kontrola danych zakonczona pomyslnie")
+          PY
+
+      - name: Zapis wersji testowej
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: HealthData-AI-Test
+          path: site
+          retention-days: 7
+
+      - name: Przygotowanie publikacji
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: site
-      - uses: actions/deploy-pages@v4
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+
+    permissions:
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+
+    steps:
+      - name: Publikacja HealthData AI
+        uses: actions/deploy-pages@v4
         id: deploy
