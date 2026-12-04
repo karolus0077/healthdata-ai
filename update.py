@@ -56,7 +56,20 @@ def gus_population(now, level):
  # BDL: ludność ogółem, zmienna 72305; poziomy nie są mieszane.
  base='https://bdl.stat.gov.pl/api/v1/'
  meta=get(base+'variables/72305?format=json&lang=pl')
- updated=datetime.date.fromisoformat(str(meta['lastUpdate'])[:10]).isoformat()
+ if str(meta.get('id'))!='72305' or meta.get('subjectId')!='P2137':
+  raise ValueError('Nieoczekiwane metadane zmiennej GUS 72305')
+ # 4.0.1: lastUpdate należy do danych lub tematu, nie musi być w zmiennej.
+ subject=get(base+'subjects/P2137?format=json&lang=pl')
+ if subject.get('id')!='P2137': raise ValueError('Nieoczekiwany temat GUS')
+ subject_update=subject.get('lastUpdate')
+ def source_date(payload):
+  for raw,scope in [(payload.get('lastUpdate'),'zbioru danych'),(subject_update,'tematu P2137')]:
+   if not isinstance(raw,str): continue
+   try:
+    date=datetime.date.fromisoformat(raw[:10])
+    if date<=datetime.date.fromisoformat(now[:10]): return date.isoformat(),scope
+   except ValueError: pass
+  raise ValueError('BDL: brak poprawnej daty lastUpdate danych i tematu P2137')
  label={2:'województwa',5:'powiaty'}[level]
  url=base+'data/by-variable/72305?'+urllib.parse.urlencode([('format','json'),('lang','pl'),('unit-level',level),('page-size',100)]+[('year',y) for y in range(2015,datetime.date.today().year+1)])
  rows=[]; seen=set(); page=0; total=0
@@ -65,6 +78,7 @@ def gus_population(now, level):
   time.sleep(0.35)
   payload=get(url+'&page='+str(page)); items=payload['results']
   if not items: break
+  updated,scope=source_date(payload)
   for area in items:
    ident=str(area['id']); name=str(area['name']).strip()
    if not name or not ident or ident in seen: raise ValueError('Nieprawidłowa lub powtórzona jednostka BDL')
@@ -73,11 +87,12 @@ def gus_population(now, level):
     v=obs.get('val'); attr=str(obs.get('attrId',''))
     if attr!='1' or v is None: continue
     if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0: raise ValueError('Nieprawidłowa liczba ludności')
-    rows.append(dict(code=f'GUS:72305:L{level}',name=f'Ludność ogółem — {label}',unit='osoby',category='Demografia',country=name+' ['+ident+']',year=int(obs['year']),value=v,source='GUS',url=url,updated=updated,fetched=now,flag='BDL attrId=1',method='GUS BDL, zmienna 72305, ludność ogółem wg grup wieku i płci, stan na 31 XII; poziom '+str(level)+'; tylko obserwacje z atrybutem 1; CC BY 4.0. Data aktualizacji zmiennej.'))
+    rows.append(dict(code=f'GUS:72305:L{level}',name=f'Ludność ogółem — {label}',unit='osoby',category='Demografia',country=name+' ['+ident+']',year=int(obs['year']),value=v,source='GUS',url=url,updated=updated,fetched=now,flag='BDL attrId=1',method='GUS BDL, zmienna 72305, ludność ogółem wg grup wieku i płci, stan na 31 XII; poziom '+str(level)+'; tylko obserwacje z atrybutem 1; CC BY 4.0. Data aktualizacji '+scope+'.'))
   total=int(payload['totalRecords'])
   if len(seen)>=total: break
   page+=1
  if len(seen)!=total: raise ValueError('Niepełna paginacja BDL')
+ print('GUS',level,'jednostki:',len(seen),'obserwacje:',len(rows),flush=True)
  return rows
 
 def main():
