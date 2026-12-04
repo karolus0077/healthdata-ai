@@ -100,13 +100,37 @@ NFZ_BASE='https://api.nfz.gov.pl/app-stat-api-jgp/'
 NFZ_PRODUCTS={'5.51.01.0001045':'A45','5.51.01.0001048':'A48','5.51.01.0001049':'A49'}
 NFZ_FIELDS={'number-of-hospitalizations':('Liczba hospitalizacji','hospitalizacje'),'number-of-patients':('Liczba pacjentów','osoby'),'duration-of-hospitalization-mediana':('Mediana czasu hospitalizacji','dni')}
 
+# 4.0.3: transport HTTP odrębny od pozostałych adapterów.
+import urllib.error
+
 def nfz_request(resource, params):
- url=NFZ_BASE+resource+'?'+urllib.parse.urlencode({'api-version':'1.1','format':'json',**params})
- time.sleep(0.35)
- payload=get(url)
- if not isinstance(payload,dict) or payload.get('errors') or not isinstance(payload.get('data'),(list,dict)):
-  raise ValueError('NFZ: nieprawidłowa odpowiedź: '+str(payload)[:180])
- data=payload['data']; return payload, data if isinstance(data,list) else [data], url
+ url=NFZ_BASE+resource+'?'+urllib.parse.urlencode({'api-version':'1.1',**params})
+ last=None
+ for attempt in range(3):
+  time.sleep(0.35)
+  req=urllib.request.Request(url,headers={'Accept':'application/json, application/vnd.api+json','User-Agent':'HealthDataAI/4.0.3 (public health data portal)'})
+  try:
+   with urllib.request.urlopen(req,timeout=40) as response:
+    final=response.geturl(); status=response.status; ct=response.headers.get('Content-Type','brak')
+    body=response.read(12*1024*1024+1)
+   if len(body)>12*1024*1024: raise ValueError('NFZ: odpowiedź przekracza limit')
+   if urllib.parse.urlsplit(final).hostname!='api.nfz.gov.pl': raise ValueError('NFZ: przekierowanie poza host API: '+final)
+   try: payload=json.loads(body)
+   except (ValueError,UnicodeError):
+    kind='HTML' if body.lstrip().startswith(b'<') else ('pusta' if not body.strip() else 'nie-JSON')
+    raise ValueError(f'NFZ HTTP {status}; {kind}; Content-Type={ct}; URL={final}; bytes={len(body)}')
+   if not isinstance(payload,dict): raise ValueError('NFZ: odpowiedź JSON nie jest obiektem')
+   if payload.get('errors'): raise ValueError('NFZ: '+str(payload['errors'])[:350])
+   if not isinstance(payload.get('data'),(list,dict)): raise ValueError('NFZ: brak sekcji data')
+   data=payload['data']; return payload,data if isinstance(data,list) else [data],url
+  except urllib.error.HTTPError as e:
+   last=RuntimeError(f'NFZ HTTP {e.code}; Content-Type={e.headers.get("Content-Type")}; URL={e.geturl()}')
+   if e.code not in (429,500,502,503,504): raise last from e
+   retry=e.headers.get('Retry-After','')
+   time.sleep(min(60,int(retry)) if retry.isdigit() else 2**attempt)
+  except (urllib.error.URLError,TimeoutError) as e:
+   last=RuntimeError('NFZ: błąd połączenia: '+str(e)); time.sleep(2**attempt)
+ raise last
 
 def nfz_date(payload,now):
  raw=payload.get('meta',{}).get('date-modified')
@@ -116,15 +140,21 @@ def nfz_date(payload,now):
  return raw
 
 def nfz_index(product):
- # Parametry wyszukiwania mogą zależeć od wersji API. Akceptujemy wyłącznie dokładny kod produktu.
  errors=[]
+ # Parametry alternatywne pozostają hipotezami do testu; dokładny kod obowiązkowy.
  for params in ({'product-code':product,'catalog':'1a'},{'code':product,'catalog':'1a'},{'benefit':product,'catalog':'1a'}):
   try:
-   payload,items,_=nfz_request('index-of-tables',params)
-   matched=[x['attributes'] for x in items if x.get('attributes',{}).get('product-code')==product]
-   if len(matched)==1: return matched[0]
-   errors.append('brak jednoznacznego kodu w odpowiedzi')
-  except Exception as e: errors.append(str(e)[:120])
+   for page in range(1,21):
+    payload,items,_=nfz_request('index-of-tables',{**params,'page':page})
+    matched=[x['attributes'] for x in items if isinstance(x,dict) and x.get('attributes',{}).get('product-code')==product]
+    if len(matched)==1: return matched[0]
+    if len(matched)>1: raise ValueError('NFZ: niejednoznaczny kod produktu')
+    if not payload.get('links',{}).get('next'): break
+   errors.append('brak dokładnego kodu w odpowiedzi')
+  except Exception as e:
+   print('NFZ diagnostyka',product,params,str(e),flush=True)
+   errors.append(str(e))
+   if 'Content-Type=' in str(e) and ('HTML' in str(e) or 'pusta' in str(e)): break
  raise ValueError('NFZ: indeks '+product+': '+'; '.join(errors))
 
 def nfz_decode(payload, product, year, now, url, expected_id):
