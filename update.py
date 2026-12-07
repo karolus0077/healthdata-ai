@@ -198,6 +198,86 @@ def nfz_product(now,product):
  if not rows: raise ValueError('NFZ: brak obserwacji')
  return rows
 
+# 4.1: discovery from official dictionary, bounded annual queries.
+NFZ_SEARCHES=('zawał','niewydolność serca','cukrzyca','nowotwór')
+NFZ_MIN_YEAR=2015
+NFZ_BRANCHES=dict(zip([f'{i:02}' for i in range(1,17)],['Dolnośląski','Kujawsko-Pomorski','Lubelski','Lubuski','Łódzki','Małopolski','Mazowiecki','Opolski','Podkarpacki','Podlaski','Pomorski','Śląski','Świętokrzyski','Warmińsko-Mazurski','Wielkopolski','Zachodniopomorski']))
+
+def nfz_discover():
+ import re
+ products=dict(NFZ_PRODUCTS); issues=[]
+ for term in NFZ_SEARCHES:
+  try:
+   matches=[]; page=1
+   while True:
+    payload,items,_=nfz_request('benefits',{'catalog':'1a','benefit':term,'page':page,'limit':25,'format':'json'})
+    for item in items:
+     code=item.get('code',''); name=item.get('name','')
+     m=re.match(r'^([A-Z][0-9]{2}[A-Z]?)\s',name) if isinstance(name,str) else None
+     if m and isinstance(code,str) and re.fullmatch(r'5\.51\.01\.\d{7}',code) and term.casefold() in name.casefold():
+      matches.append((code,m.group(1)))
+    if not payload.get('links',{}).get('next'): break
+    page+=1
+    if page>20: raise ValueError('Limit stron słownika')
+   candidates=sorted(set(matches)-set(products.items()))
+   if not candidates: raise ValueError('Brak nowych dopasowań')
+   code,label=candidates[0]; products[code]=label
+   print('NFZ słownik',term,code,label,flush=True)
+  except Exception as e: issues.append((term,str(e)))
+ return products,issues
+
+def nfz_extended_decode(payload,product,year,now,url,ident,regional,name):
+ if not regional:
+  rows=nfz_decode(payload,product,year,now,url,ident)
+  if payload['data']['attributes'].get('name')!=name: raise ValueError('Niezgodna nazwa')
+  return rows
+ obj=payload['data']; a=obj['attributes']; updated=nfz_date(payload,now)
+ if obj.get('type')!='basic-data' or obj.get('id')!=ident or a.get('code')!=product or a.get('year')!=year or a.get('name')!=name: raise ValueError('Niezgodna tabela OW')
+ if payload.get('links',{}).get('next') or payload.get('meta',{}).get('count')!=len(a['data']): raise ValueError('Niepełna odpowiedź OW')
+ rows=[]; seen=set()
+ for v in a['data']:
+  branch=v.get('branch')
+  if branch not in NFZ_BRANCHES or v.get('hospital-types') not in (None,'') or branch in seen: raise ValueError('Nieznany lub powtórzony OW / typ szpitala')
+  seen.add(branch)
+  for field,(label,unit) in NFZ_FIELDS.items():
+   value=v.get(field)
+   if value is None: continue
+   if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<0 or (field.startswith('number-') and int(value)!=value): raise ValueError('Nieprawidłowa wartość OW')
+   rows.append(dict(code='NFZ:JGP:'+product+':'+field+':OW',name='NFZ '+NFZ_PRODUCTS[product]+' — '+label+' (oddziały NFZ)',unit=unit,category='System ochrony zdrowia',country='OW NFZ '+NFZ_BRANCHES[branch]+' ['+branch+']',year=year,value=value,source='NFZ',url=url,updated=updated,fetched=now,flag='OW NFZ '+branch,method='NFZ JGP '+product+' — '+name+'; pełny rok; oddział wojewódzki NFZ, nie miejsce zamieszkania pacjenta; bez sumowania. Data modyfikacji zasobu: meta.date-modified.'))
+ if not rows: raise ValueError('Brak wartości OW')
+ return rows
+
+def nfz_extended(now,product):
+ import uuid
+ name=nfz_name(product); rows=[]; issues=[]
+ for year in range(NFZ_MIN_YEAR,int(now[:4])):
+  try:
+   _,items,_=nfz_request('index-of-tables',{'catalog':'1a','name':name,'year':year,'format':'json'})
+   if len(items)!=1 or items[0].get('type')!='index-of-tables': raise ValueError('Niejednoznaczny indeks')
+   a=items[0]['attributes']
+   if a.get('product-code')!=product or a.get('product-name')!=name: raise ValueError('Niezgodny produkt')
+   ys=[y for y in a['years'] if y.get('year')==year]
+   if not ys:
+    issues.append((year,'indeks','BRAK','Brak roku w indeksie')); continue
+   if len(ys)!=1: raise ValueError('Powtórzony rok')
+   tables=[t for t in (ys[0].get('tables') or []) if t.get('type')=='general-data']
+   if not tables:
+    issues.append((year,'indeks','BRAK','Brak tabeli całorocznej')); continue
+   if len(tables)!=1: raise ValueError('Niejednoznaczna tabela')
+   ident=str(uuid.UUID(tables[0]['id']))
+  except Exception as e:
+   issues.append((year,'indeks','BŁĄD',str(e))); continue
+  for regional in (False,True):
+   scope='OW' if regional else 'PL'
+   try:
+    payload,_,url=nfz_request('basic-data/'+ident,{'branch':str(regional).lower(),'hospitalType':'false','format':'json','page':1,'limit':25})
+    part=nfz_extended_decode(payload,product,year,now,url,ident,regional,name)
+    if not part: raise ValueError('Brak wartości')
+    rows.extend(part)
+    print('NFZ',product,year,scope,len(part),flush=True)
+   except Exception as e: issues.append((year,scope,'BŁĄD',str(e)))
+ return rows,issues
+
 def main():
  now=datetime.datetime.now(datetime.timezone.utc).isoformat(); rows=[]; logs=[]
  def run(code,fn):
@@ -213,17 +293,32 @@ def main():
   code='ESTAT:ilc_hch10:'+bmi
   run(code,lambda: euro(now,'ilc_hch10',{'sex':'T','freq':'A','unit':'PC','age':'Y_GE18','isced11':'TOTAL','bmi':bmi},name=name,unit='%',category='Otyłość',series_code=code))
  for level in (2,5): run(f'GUS:72305:L{level}',lambda: gus_population(now,level))
- for product in NFZ_PRODUCTS:
+ # Discovery failures and individual year/scope failures are visible in logs.
+ products,discovery_issues=nfz_discover()
+ NFZ_PRODUCTS.update(products)
+ for term,message in discovery_issues:
+  logs.append(dict(code='NFZ:DISCOVERY:'+term,status='BŁĄD',count=0,message=message))
+ for product in products:
   try:
-   nfz_rows=nfz_product(now,product)
+   nfz_rows,issues=nfz_extended(now,product)
   except Exception as exc:
-   for field in NFZ_FIELDS:
-    code='NFZ:JGP:'+product+':'+field
-    logs.append(dict(code=code,status='BŁĄD',count=0,message=str(exc))); print(code,'BŁĄD',str(exc),flush=True)
-  else:
-   for field in NFZ_FIELDS:
-    code='NFZ:JGP:'+product+':'+field
+   nfz_rows=[]; issues=[('ALL','indeks','BŁĄD',str(exc))]
+  for year,scope,status,message in issues:
+   logs.append(dict(code=f'NFZ:CHECK:{product}:{year}:{scope}',status=status,count=0,message=message))
+  # Keep the pilot as a fallback if historical discovery failed for 2023.
+  if product in ('5.51.01.0001045','5.51.01.0001048','5.51.01.0001049') and not any(r['year']==2023 and r['country']=='Polska' for r in nfz_rows):
+   try: nfz_rows.extend(nfz_product(now,product))
+   except Exception as exc: logs.append(dict(code='NFZ:PILOT:'+product,status='BŁĄD',count=0,message=str(exc)))
+  for field in NFZ_FIELDS:
+   for suffix in ('',':OW'):
+    code='NFZ:JGP:'+product+':'+field+suffix
     run(code,lambda code=code:[r for r in nfz_rows if r['code']==code])
+ # Fail closed if previously working baseline is absent; no incomplete deployment.
+ required=set(IND)|{'ESTAT:demo_mlexpec','ESTAT:demo_r_mlifexp','ESTAT:hlth_cd_asdr2','ESTAT:ilc_hch10:BMI_GE25','ESTAT:ilc_hch10:BMI_GE30','GUS:72305:L2','GUS:72305:L5'}
+ if not required.issubset({r['code'] for r in rows}): raise RuntimeError('Brak bazowej serii WDI/Eurostat/GUS')
+ for product in ('5.51.01.0001045','5.51.01.0001048','5.51.01.0001049'):
+  for field in NFZ_FIELDS:
+   if not any(r['code']=='NFZ:JGP:'+product+':'+field and r['year']==2023 and r['country']=='Polska' for r in rows): raise RuntimeError('Brak danych pilota NFZ 2023: '+product+' '+field)
  if any(x['status']!='OK' for x in logs[:7]): raise RuntimeError('Import podstawowy niepełny; zachowano poprzednią publikację')
  rows.sort(key=lambda r:(r['code'],r['country'],r['year']))
  reports=[]
