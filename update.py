@@ -108,9 +108,9 @@ def nfz_request(resource, params):
  last=None
  for attempt in range(3):
   time.sleep(0.35)
-  req=urllib.request.Request(url,headers={'Accept':'application/json, application/vnd.api+json','User-Agent':'HealthDataAI/4.0.3 (public health data portal)'})
+  req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'Mozilla/5.0','Accept-Encoding':'identity'})
   try:
-   with urllib.request.urlopen(req,timeout=40) as response:
+   with urllib.request.urlopen(req,timeout=60) as response:
     final=response.geturl(); status=response.status; ct=response.headers.get('Content-Type','brak')
     body=response.read(12*1024*1024+1)
    if len(body)>12*1024*1024: raise ValueError('NFZ: odpowiedź przekracza limit')
@@ -120,11 +120,12 @@ def nfz_request(resource, params):
     kind='HTML' if body.lstrip().startswith(b'<') else ('pusta' if not body.strip() else 'nie-JSON')
     raise ValueError(f'NFZ HTTP {status}; {kind}; Content-Type={ct}; URL={final}; bytes={len(body)}')
    if not isinstance(payload,dict): raise ValueError('NFZ: odpowiedź JSON nie jest obiektem')
-   if payload.get('errors'): raise ValueError('NFZ: '+str(payload['errors'])[:350])
+   if payload.get('errors'): raise ValueError('NFZ: '+str(payload['errors']))
    if not isinstance(payload.get('data'),(list,dict)): raise ValueError('NFZ: brak sekcji data')
    data=payload['data']; return payload,data if isinstance(data,list) else [data],url
   except urllib.error.HTTPError as e:
-   last=RuntimeError(f'NFZ HTTP {e.code}; Content-Type={e.headers.get("Content-Type")}; URL={e.geturl()}')
+   detail=e.read(65536).decode('utf-8','replace')
+   last=RuntimeError(f'NFZ HTTP {e.code}; Content-Type={e.headers.get("Content-Type")}; URL={e.geturl()}; BODY={detail}')
    if e.code not in (429,500,502,503,504): raise last from e
    retry=e.headers.get('Retry-After','')
    time.sleep(min(60,int(retry)) if retry.isdigit() else 2**attempt)
@@ -139,32 +140,35 @@ def nfz_date(payload,now):
  if date>datetime.date.fromisoformat(now[:10]): raise ValueError('NFZ: przyszła data modyfikacji')
  return raw
 
-def nfz_index(product):
- errors=[]
- # Parametry alternatywne pozostają hipotezami do testu; dokładny kod obowiązkowy.
- for params in ({'product-code':product,'catalog':'1a'},{'code':product,'catalog':'1a'},{'benefit':product,'catalog':'1a'}):
-  try:
-   for page in range(1,21):
-    payload,items,_=nfz_request('index-of-tables',{**params,'page':page})
-    matched=[x['attributes'] for x in items if isinstance(x,dict) and x.get('attributes',{}).get('product-code')==product]
-    if len(matched)==1: return matched[0]
-    if len(matched)>1: raise ValueError('NFZ: niejednoznaczny kod produktu')
-    if not payload.get('links',{}).get('next'): break
-   errors.append('brak dokładnego kodu w odpowiedzi')
-  except Exception as e:
-   print('NFZ diagnostyka',product,params,str(e),flush=True)
-   errors.append(str(e))
-   if 'Content-Type=' in str(e) and ('HTML' in str(e) or 'pusta' in str(e)): break
- raise ValueError('NFZ: indeks '+product+': '+'; '.join(errors))
+# 4.0.5: parametry i struktura potwierdzone w diagnostyce na Macu.
+# Pilot: rok 2023. Pozostale lata dopiero po weryfikacji importu na Actions.
+NFZ_YEARS=(2023,)
+
+def nfz_name(product):
+ _,items,_=nfz_request('benefits',{'catalog':'1a','benefit':NFZ_PRODUCTS[product],'page':1,'limit':25,'format':'json'})
+ matched=[x['name'] for x in items if isinstance(x,dict) and x.get('code')==product and isinstance(x.get('name'),str) and x['name'].strip()]
+ if len(matched)!=1: raise ValueError('NFZ: brak jednoznacznej nazwy produktu '+product)
+ return matched[0]
+
+def nfz_index(product,name,year):
+ _,items,_=nfz_request('index-of-tables',{'catalog':'1a','name':name,'year':year,'format':'json'})
+ if len(items)!=1 or items[0].get('type')!='index-of-tables': raise ValueError('NFZ: niejednoznaczny indeks')
+ a=items[0]['attributes']
+ if a.get('product-code')!=product or a.get('product-name')!=name: raise ValueError('NFZ: niezgodny produkt w indeksie')
+ years=[y for y in a['years'] if y.get('year')==year]
+ if len(years)!=1: raise ValueError('NFZ: brak jednoznacznego roku w indeksie')
+ return years[0]
 
 def nfz_decode(payload, product, year, now, url, expected_id):
  updated=nfz_date(payload,now); data=payload['data']; data=data if isinstance(data,list) else [data]
  if len(data)!=1: raise ValueError('NFZ: niejednoznaczna tabela')
  obj=data[0]; a=obj['attributes']
+ if obj.get('type')!='basic-data': raise ValueError('NFZ: niezgodny typ tabeli')
  if str(obj.get('id'))!=str(expected_id) or str(a.get('code'))!=product or int(a['year'])!=year:
   raise ValueError('NFZ: niezgodny identyfikator, produkt lub rok')
  name=str(a['name']).strip()
  if not name: raise ValueError('NFZ: brak nazwy świadczenia')
+ if payload.get('links',{}).get('next') or payload.get('meta',{}).get('count')!=1: raise ValueError('NFZ: oczekiwano jednego rekordu krajowego')
  # Tylko krajowy wiersz ogółem. Nie sumujemy oddziałów ani typów szpitali.
  totals=[v for v in a['data'] if v.get('branch') in (None,'') and v.get('hospital-types') in (None,'')]
  if len(totals)!=1: raise ValueError('NFZ: brak jednoznacznego wiersza krajowego')
@@ -174,33 +178,24 @@ def nfz_decode(payload, product, year, now, url, expected_id):
   if v is None: continue
   if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0: raise ValueError('NFZ: nieprawidłowa wartość '+field)
   if field in ('number-of-hospitalizations','number-of-patients') and int(v)!=v: raise ValueError('NFZ: liczba niecałkowita')
-  rows.append(dict(code='NFZ:JGP:'+product+':'+field,name='NFZ '+NFZ_PRODUCTS[product]+' — '+label,unit=unit,category='System ochrony zdrowia',country='Polska',year=year,value=v,source='NFZ',url=url,updated=updated,fetched=now,flag='',method='Źródło: https://api.nfz.gov.pl/ ; JGP '+product+' — '+name+'; pełny rok, krajowy wiersz ogółem; wartości bez zmian. Data aktualizacji zasobu: meta.date-modified. Nie jest to liczba wszystkich zachorowań ani wszystkich hospitalizacji w Polsce.'))
+  rows.append(dict(code='NFZ:JGP:'+product+':'+field,name='NFZ '+NFZ_PRODUCTS[product]+' — '+label,unit=unit,category='System ochrony zdrowia',country='Polska',year=year,value=v,source='NFZ',url=url,updated=updated,fetched=now,flag='',method='Źródło: https://api.nfz.gov.pl/ ; JGP '+product+' — '+name+'; pełny rok, krajowy wiersz ogółem; wartości bez zmian. Data modyfikacji zasobu deklarowana przez API: meta.date-modified; nie jest to potwierdzenie daty zmiany samych wartości. Nie jest to liczba wszystkich zachorowań ani wszystkich hospitalizacji w Polsce.'))
  return rows
 
 def nfz_product(now,product):
- index=nfz_index(product); rows=[]; seen=set(); issues=[]
- for y in sorted(index['years'],key=lambda x:int(x['year']),reverse=True):
-  year=int(y['year'])
-  if not 2019<=year<int(now[:4]): continue
-  # Wyłącznie tables roczne, nigdy periods (niepełne lata).
-  candidates=[]
-  for table in y.get('tables',[]):
-   a=table.get('attributes',{}); extra=a.get('additional-infromation',a.get('additional-information',{})) or {}
-   if str(a.get('resource-name','')).strip('/').lower()!='basic-data': continue
-   if any(extra.get(k) is True for k in ('divided-by-branches','divided-by-hospital-types','divided-by-products')): continue
-   candidates.append(table)
-  if not candidates: continue
-  if len(candidates)!=1 or year in seen:
-   issues.append(str(year)+': niejednoznaczna tabela'); continue
-  seen.add(year); ident=str(candidates[0]['id'])
-  try:
-   payload,_,url=nfz_request('basic-data/'+urllib.parse.quote(ident,safe=''),{})
-   part=nfz_decode(payload,product,year,now,url,ident)
-   if not part: raise ValueError('brak wartości')
-   rows.extend(part)
-  except Exception as e: issues.append(str(year)+': '+str(e)[:130])
- if issues: raise ValueError('NFZ: '+ '; '.join(issues))
- if not rows: raise ValueError('NFZ: brak rocznych tabel krajowych z metadanymi')
+ import uuid
+ name=nfz_name(product); rows=[]
+ for year in NFZ_YEARS:
+  if year>=int(now[:4]): continue
+  y=nfz_index(product,name,year)
+  candidates=[t for t in y.get('tables',[]) if t.get('type')=='general-data']
+  if len(candidates)!=1: raise ValueError('NFZ: brak jednoznacznej tabeli general-data dla '+str(year))
+  ident=str(uuid.UUID(candidates[0]['id']))
+  payload,_,url=nfz_request('basic-data/'+ident,{'branch':'false','hospitalType':'false','format':'json','page':1,'limit':25})
+  if payload['data']['attributes'].get('name')!=name: raise ValueError('NFZ: niezgodna nazwa w danych ogolnych')
+  part=nfz_decode(payload,product,year,now,url,ident)
+  if not part: raise ValueError('NFZ: brak wartosci')
+  rows.extend(part)
+ if not rows: raise ValueError('NFZ: brak obserwacji')
  return rows
 
 def main():
@@ -224,7 +219,7 @@ def main():
   except Exception as exc:
    for field in NFZ_FIELDS:
     code='NFZ:JGP:'+product+':'+field
-    logs.append(dict(code=code,status='BŁĄD',count=0,message=str(exc)[:250])); print(code,'BŁĄD',str(exc),flush=True)
+    logs.append(dict(code=code,status='BŁĄD',count=0,message=str(exc))); print(code,'BŁĄD',str(exc),flush=True)
   else:
    for field in NFZ_FIELDS:
     code='NFZ:JGP:'+product+':'+field
