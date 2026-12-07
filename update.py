@@ -97,11 +97,14 @@ def gus_population(now, level):
 
 # 4.0.2 — NFZ JGP, pilot. Dokumentacja: https://api.nfz.gov.pl/app-stat-api-jgp/
 NFZ_BASE='https://api.nfz.gov.pl/app-stat-api-jgp/'
-NFZ_PRODUCTS={'5.51.01.0001045':'A45','5.51.01.0001048':'A48','5.51.01.0001049':'A49'}
+NFZ_PRODUCTS={'5.51.01.0001045':'A45','5.51.01.0001048':'A48','5.51.01.0001049':'A49','5.51.01.0010034':'K34'}
 NFZ_FIELDS={'number-of-hospitalizations':('Liczba hospitalizacji','hospitalizacje'),'number-of-patients':('Liczba pacjentów','osoby'),'duration-of-hospitalization-mediana':('Mediana czasu hospitalizacji','dni')}
 
 # 4.0.3: transport HTTP odrębny od pozostałych adapterów.
 import urllib.error
+
+class NFZUnclearResponse(ValueError):
+ pass
 
 def nfz_request(resource, params):
  url=NFZ_BASE+resource+'?'+urllib.parse.urlencode({'api-version':'1.1',**params})
@@ -121,7 +124,7 @@ def nfz_request(resource, params):
     raise ValueError(f'NFZ HTTP {status}; {kind}; Content-Type={ct}; URL={final}; bytes={len(body)}')
    if not isinstance(payload,dict): raise ValueError('NFZ: odpowiedź JSON nie jest obiektem')
    if payload.get('errors'): raise ValueError('NFZ: '+str(payload['errors']))
-   if not isinstance(payload.get('data'),(list,dict)): raise ValueError('NFZ: brak sekcji data')
+   if not isinstance(payload.get('data'),(list,dict)): raise NFZUnclearResponse('NFZ: brak poprawnej sekcji data; '+url+'; BODY='+json.dumps(payload,ensure_ascii=False)[:2000])
    data=payload['data']; return payload,data if isinstance(data,list) else [data],url
   except urllib.error.HTTPError as e:
    detail=e.read(65536).decode('utf-8','replace')
@@ -199,7 +202,8 @@ def nfz_product(now,product):
  return rows
 
 # 4.1: discovery from official dictionary, bounded annual queries.
-NFZ_SEARCHES=('zawał','niewydolność serca','cukrzyca','nowotwór')
+# 4.1.1: jawne kody JGP, bez automatycznego wyboru przypadkowej grupy.
+NFZ_SEARCHES=('E10','E11','E53','E53G','E54','J08','D28')
 NFZ_MIN_YEAR=2015
 NFZ_BRANCHES=dict(zip([f'{i:02}' for i in range(1,17)],['Dolnośląski','Kujawsko-Pomorski','Lubelski','Lubuski','Łódzki','Małopolski','Mazowiecki','Opolski','Podkarpacki','Podlaski','Pomorski','Śląski','Świętokrzyski','Warmińsko-Mazurski','Wielkopolski','Zachodniopomorski']))
 
@@ -208,22 +212,26 @@ def nfz_discover():
  products=dict(NFZ_PRODUCTS); issues=[]
  for term in NFZ_SEARCHES:
   try:
-   matches=[]; page=1
+   matches=set(); page=1
    while True:
     payload,items,_=nfz_request('benefits',{'catalog':'1a','benefit':term,'page':page,'limit':25,'format':'json'})
     for item in items:
      code=item.get('code',''); name=item.get('name','')
      m=re.match(r'^([A-Z][0-9]{2}[A-Z]?)\s',name) if isinstance(name,str) else None
-     if m and isinstance(code,str) and re.fullmatch(r'5\.51\.01\.\d{7}',code) and term.casefold() in name.casefold():
-      matches.append((code,m.group(1)))
+     if m and m.group(1)==term and isinstance(code,str) and re.fullmatch(r'5\.51\.01\.\d{7}',code):
+      matches.add(code)
     if not payload.get('links',{}).get('next'): break
     page+=1
     if page>20: raise ValueError('Limit stron słownika')
-   candidates=sorted(set(matches)-set(products.items()))
-   if not candidates: raise ValueError('Brak nowych dopasowań')
-   code,label=candidates[0]; products[code]=label
-   print('NFZ słownik',term,code,label,flush=True)
-  except Exception as e: issues.append((term,str(e)))
+   if not matches:
+    issues.append((term,'BRAK','Brak dokładnego kodu w odpowiedzi słownika')); continue
+   if len(matches)!=1: raise ValueError('Niejednoznaczny kod JGP: '+str(sorted(matches)))
+   code=next(iter(matches))
+   if code in products and products[code]!=term: raise ValueError('Konflikt kodów JGP')
+   products[code]=term
+   print('NFZ słownik',term,code,flush=True)
+  except NFZUnclearResponse as e: issues.append((term,'NIEZWERYFIKOWANE',str(e)))
+  except Exception as e: issues.append((term,'BŁĄD',str(e)))
  return products,issues
 
 def nfz_extended_decode(payload,product,year,now,url,ident,regional,name):
@@ -265,6 +273,8 @@ def nfz_extended(now,product):
     issues.append((year,'indeks','BRAK','Brak tabeli całorocznej')); continue
    if len(tables)!=1: raise ValueError('Niejednoznaczna tabela')
    ident=str(uuid.UUID(tables[0]['id']))
+  except NFZUnclearResponse as e:
+   issues.append((year,'indeks','NIEZWERYFIKOWANE',str(e))); continue
   except Exception as e:
    issues.append((year,'indeks','BŁĄD',str(e))); continue
   for regional in (False,True):
@@ -296,8 +306,8 @@ def main():
  # Discovery failures and individual year/scope failures are visible in logs.
  products,discovery_issues=nfz_discover()
  NFZ_PRODUCTS.update(products)
- for term,message in discovery_issues:
-  logs.append(dict(code='NFZ:DISCOVERY:'+term,status='BŁĄD',count=0,message=message))
+ for term,status,message in discovery_issues:
+  logs.append(dict(code='NFZ:DISCOVERY:'+term,status=status,count=0,message=message))
  for product in products:
   try:
    nfz_rows,issues=nfz_extended(now,product)
@@ -312,13 +322,23 @@ def main():
   for field in NFZ_FIELDS:
    for suffix in ('',':OW'):
     code='NFZ:JGP:'+product+':'+field+suffix
-    run(code,lambda code=code:[r for r in nfz_rows if r['code']==code])
+    part=[r for r in nfz_rows if r['code']==code]
+    if part: run(code,lambda part=part:part)
+    else: logs.append(dict(code=code,status='NIEZWERYFIKOWANE',count=0,message='Brak potwierdzonych obserwacji; sprawdź wpisy NFZ:CHECK'))
  # Fail closed if previously working baseline is absent; no incomplete deployment.
  required=set(IND)|{'ESTAT:demo_mlexpec','ESTAT:demo_r_mlifexp','ESTAT:hlth_cd_asdr2','ESTAT:ilc_hch10:BMI_GE25','ESTAT:ilc_hch10:BMI_GE30','GUS:72305:L2','GUS:72305:L5'}
  if not required.issubset({r['code'] for r in rows}): raise RuntimeError('Brak bazowej serii WDI/Eurostat/GUS')
  for product in ('5.51.01.0001045','5.51.01.0001048','5.51.01.0001049'):
   for field in NFZ_FIELDS:
    if not any(r['code']=='NFZ:JGP:'+product+':'+field and r['year']==2023 and r['country']=='Polska' for r in rows): raise RuntimeError('Brak danych pilota NFZ 2023: '+product+' '+field)
+ # 4.1.1: nie publikuj przy utracie wcześniej potwierdzonego pokrycia NFZ.
+ actual={(r['code'],r['country'],r['year']) for r in rows}
+ for product,start in [('5.51.01.0001045',2015),('5.51.01.0001048',2015),('5.51.01.0001049',2015),('5.51.01.0010034',2020)]:
+  for year in range(start,2025):
+   for field in NFZ_FIELDS:
+    code='NFZ:JGP:'+product+':'+field
+    expected=[(code,'Polska',year)]+[(code+':OW','OW NFZ '+name+' ['+branch+']',year) for branch,name in NFZ_BRANCHES.items()]
+    if not set(expected).issubset(actual): raise RuntimeError('Utrata pokrycia NFZ 4.1: '+code+' '+str(year))
  if any(x['status']!='OK' for x in logs[:7]): raise RuntimeError('Import podstawowy niepełny; zachowano poprzednią publikację')
  rows.sort(key=lambda r:(r['code'],r['country'],r['year']))
  reports=[]
