@@ -1316,16 +1316,35 @@ WHO_SERIES={
  'NCDMORT3070':('Ryzyko zgonu między 30. a 70. rokiem życia z powodu chorób sercowo-naczyniowych, nowotworów, cukrzycy lub przewlekłych chorób oddechowych — WHO','%','Choroby przewlekłe',('30','70','probability')),
  'SDGSUICIDE':('Współczynnik zgonów samobójczych — surowy, WHO','na 100 000 osób','Zdrowie psychiczne',('suicide','crude')),
 }
+def who_request(req):
+ for attempt in range(3):
+  try:
+   with urllib.request.urlopen(req,timeout=45) as response:
+    target=urllib.parse.urlsplit(response.geturl())
+    if target.scheme!='https' or target.netloc!='ghoapi.azureedge.net': raise ValueError('WHO: przekierowanie poza host')
+    raw=response.read()
+    try: return json.loads(raw)
+    except ValueError as exc: raise ValueError(f'WHO: niepoprawny JSON; HTTP {response.status}; Content-Type={response.headers.get("Content-Type")}; bytes={len(raw)}; URL={req.full_url}; body={raw[:4000]!r}') from exc
+  except urllib.error.HTTPError as exc:
+   body=exc.read(8192).decode('utf-8',errors='replace')
+   message=f'WHO HTTP {exc.code} {exc.reason}; Content-Type={exc.headers.get("Content-Type")}; URL={req.full_url}; body={body}'
+   print(message,flush=True)
+   if exc.code not in (429,500,502,503,504) or attempt==2: raise RuntimeError(message) from exc
+   delay=exc.headers.get('Retry-After','')
+   time.sleep(min(60,max(2**(attempt+1),int(delay) if delay.isdigit() else 0)))
+  except (urllib.error.URLError,TimeoutError) as exc:
+   print(f'WHO transport; URL={req.full_url}; {exc}',flush=True)
+   if attempt==2: raise
+   time.sleep(2**(attempt+1))
+
 def who_pages(path,params):
  url=WHO_BASE+path+'?'+urllib.parse.urlencode(params); seen=set(); result=[]
  for _ in range(100):
   p=urllib.parse.urlsplit(url)
   if p.scheme!='https' or p.netloc!='ghoapi.azureedge.net' or not p.path.startswith('/api/') or url in seen: raise ValueError('WHO: niedozwolona lub powtórzona strona')
   seen.add(url)
-  req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'HealthDataAI/4.2.1','Accept-Encoding':'identity'})
-  with urllib.request.urlopen(req,timeout=45) as response:
-   if urllib.parse.urlsplit(response.geturl()).netloc!='ghoapi.azureedge.net': raise ValueError('WHO: przekierowanie poza host')
-   payload=json.load(response)
+  req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'HealthDataAI/4.2.2','Accept-Encoding':'identity'})
+  payload=who_request(req)
   if not isinstance(payload,dict) or not isinstance(payload.get('value'),list): raise ValueError('WHO: brak listy value')
   result.extend(payload['value']); nxt=payload.get('@odata.nextLink')
   if not nxt: return result
@@ -1346,9 +1365,8 @@ def parse_who_date(value):
 
 WHO_AGE={'WHOSIS_000001':None,'NCDMORT3070':'AGEGROUP_YEARS30-69','SDGSUICIDE':'AGEGROUP_YEARSALL'}
 
-def who_rows(code,now,countries=None):
- countries=COUNTRIES if countries is None else countries
- title=who_metadata(code); name,unit,category,_=WHO_SERIES[code]
+def who_batch(code,now,countries,title):
+ name,unit,category,_=WHO_SERIES[code]
  filters="SpatialDimType eq 'COUNTRY' and TimeDimType eq 'YEAR' and TimeDim ge 2000 and (Dim1 eq 'SEX_BTSX' or Dim1 eq 'BTSX')"
  age=WHO_AGE[code]
  age_filter="Dim2 eq null and Dim2Type eq null" if age is None else f"Dim2Type eq 'AGEGROUP' and Dim2 eq '{age}'"
@@ -1371,8 +1389,30 @@ def who_rows(code,now,countries=None):
   method='WHO GHO; '+title+'; obie płcie; wiek: '+(age or 'bez dodatkowego wymiaru')+'; NumericValue; Date = znacznik rekordu API, nie data publikacji. '
   method+='Przedział niepewności (jeśli podano): '+str(r.get('Low'))+' / '+str(r.get('High'))+'. '+str(r.get('Comments') or '')
   rows.append(dict(code='WHO:'+code,name=name,unit=unit,category=category,country=countries[key[0]],year=year,value=v,source='WHO — GHO',url=WHO_BASE+code+'?'+urllib.parse.urlencode({'$filter':f"SpatialDim eq '{key[0]}' and TimeDim eq {year} and Dim1 eq '{r['Dim1']}' and ({age_filter}) and Dim3 eq null and Dim3Type eq null"}),updated=date,fetched=now,flag='',method=method))
- if not rows: raise ValueError('WHO: brak potwierdzonych obserwacji')
  return rows
+
+def who_rows(code,now,countries=None):
+ countries=COUNTRIES if countries is None else countries
+ if not countries or len(set(countries.values()))!=len(countries): raise ValueError('WHO: nieprawidłowa lista krajów')
+ title=who_metadata(code)
+ keys=list(countries); rows=[]; failures=[]; total=(len(keys)+1)//2
+ for i in range(0,len(keys),2):
+  batch={k:countries[k] for k in keys[i:i+2]}
+  label=f'{code} partia {i//2+1}/{total} '+','.join(batch)
+  try:
+   part=who_batch(code,now,batch,title)
+   counts={k:sum(r['country']==name for r in part) for k,name in batch.items()}
+   print('WHO',label,'OK',counts,flush=True)
+   missing=[k for k,n in counts.items() if not n]
+   if missing: raise ValueError('Brak potwierdzonych obserwacji dla '+','.join(missing))
+   rows.extend(part)
+  except Exception as exc:
+   failures.append(label+': '+str(exc)); print('WHO',label,'BŁĄD',str(exc),flush=True)
+  time.sleep(.2)
+ if failures: raise RuntimeError(f'WHO: {len(failures)}/{total} partii niepełnych; '+ ' | '.join(failures))
+ if len({(r['code'],r['country'],r['year']) for r in rows})!=len(rows): raise ValueError('WHO: duplikaty między partiami')
+ return rows
+
 
 def main():
  now=datetime.datetime.now(datetime.timezone.utc).isoformat(); rows=[]; logs=[]
