@@ -1,93 +1,136 @@
 name: Aktualizacja HealthData AI
-
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - upgrade-v4
+    branches: [main, upgrade-v4]
   schedule:
     - cron: '23 5 * * *'
-
 permissions:
   contents: read
-
 concurrency:
   group: healthdata-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
   build:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/upgrade-v4'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      GEO_BRANCH: healthdata-geo-memory-${{ github.ref_name }}
+      HEALTHDATA_GEO_LIMIT: '60'
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Sprawdzenie kodu Python
-        run: python -m py_compile update.py
-
-      - name: Pobieranie danych zdrowotnych
-        run: python update.py
-
-      - name: Kontrola danych
+      - name: Przywróć trwałą pamięć współrzędnych
+        shell: bash
         run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
-
-          assert Path("site/index.html").is_file()
-          assert Path("site/data.csv").is_file()
-
-          data = json.loads(
-              Path("site/data.json").read_text(
-                  encoding="utf-8"
-              )
-          )
-
-          assert data["rows"], "Brak danych"
-
-          for row in data["rows"]:
-              for key in ("source", "unit", "year",
-                          "updated", "url"):
-                  assert row.get(key), key
-
-          print("Liczba obserwacji:", len(data["rows"]))
-          print("Kontrola danych zakonczona pomyslnie")
-          PY
-
-      - name: Zapis wersji testowej
-        if: github.ref != 'refs/heads/main'
+          set -euo pipefail
+          mkdir -p .healthdata-geo
+          # Odczyt błędu sieci nie jest traktowany jako brak gałęzi.
+          remote=$(git ls-remote --heads origin "refs/heads/$GEO_BRANCH")
+          if [ -n "$remote" ]; then
+            git fetch --no-tags origin "refs/heads/$GEO_BRANCH"
+            git show FETCH_HEAD:cache-v1.json > .healthdata-geo/cache-v1.json
+            git rev-parse FETCH_HEAD > "$RUNNER_TEMP/geo-parent"
+          else
+            : > "$RUNNER_TEMP/geo-parent"
+          fi
+          python - <<'PYCODE'
+          import json, pathlib, base64, zlib, datetime
+          path = pathlib.Path('.healthdata-geo/cache-v1.json')
+          seed = json.loads(zlib.decompress(base64.b64decode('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')))
+          old = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+          if not isinstance(old, dict):
+              raise ValueError('Nieprawidłowa pamięć współrzędnych')
+          merged = dict(seed)
+          for key, record in old.items():
+              if not isinstance(record, dict):
+                  raise ValueError('Nieprawidłowy wpis pamięci')
+              # Nigdy nie zastępuj potwierdzonego punktu z kopii startowej brakiem.
+              if key in seed and not record.get('point'):
+                  continue
+              if key not in seed or record.get('checked','') >= seed[key].get('checked',''):
+                  merged[key] = record
+          path.write_text(json.dumps(merged, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+          print('GEO SEED', len(seed), 'GEO RESTORE', len(old), 'GEO READY', len(merged))
+          PYCODE
+      - name: Aktualizacja wszystkich źródeł
+        run: |
+          python -m py_compile update.py
+          python update.py
+      - name: Kontrola danych i atlasu
+        run: |
+          python - <<'PYCODE'
+          import csv, json, pathlib, math, runpy
+          p = pathlib.Path('site')
+          for name in ('index.html','atlas.html','data.json','data.csv','medical-registry.json','medical-map.geojson'):
+              assert (p/name).is_file() and (p/name).stat().st_size, name
+          d=json.loads((p/'data.json').read_text(encoding='utf-8')); rows=d['rows']
+          engine=runpy.run_path('update.py',run_name='workflow_validation')
+          engine['check_baseline_501'](rows)
+          assert len(rows)>=27897
+          assert all(all(r.get(k) not in (None,'') for k in ('source','unit','year','updated','url')) and type(r['value']) in (int,float) and math.isfinite(r['value']) for r in rows)
+          with (p/'data.csv').open(encoding='utf-8-sig',newline='') as f:
+              assert sum(1 for _ in csv.DictReader(f))==len(rows)
+          r=json.loads((p/'medical-registry.json').read_text(encoding='utf-8')); g=json.loads((p/'medical-map.geojson').read_text(encoding='utf-8'))
+          sites={s['id']:s for s in r['sites']}; assert len(sites)==len(r['sites'])
+          assert len(r['queues'])==r['summary']['records'] and len(sites)==r['summary']['site_groups']
+          assert len({q['id'] for q in r['queues']})==len(r['queues'])
+          assert all(q['site_id'] in sites for q in r['queues'])
+          mapped={k:s['coordinates'] for k,s in sites.items() if s.get('coordinates')}
+          assert len(g['features'])==len(mapped)==r['summary']['mapped']
+          assert {f['properties']['id']:f['geometry']['coordinates'] for f in g['features']}==mapped
+          cache=json.loads(pathlib.Path('.healthdata-geo/cache-v1.json').read_text(encoding='utf-8'))
+          assert isinstance(cache,dict) and len(cache)>=74
+          print('KONTROLA OK',len(rows),'obserwacji;',len(r['queues']),'świadczeń;',len(mapped),'grup na mapie;',len(cache),'wpisów pamięci')
+          PYCODE
+      - name: Zapisz trwałą pamięć współrzędnych
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Osobne drzewo Git, bez zmian w main ani upgrade-v4.
+          parent=$(cat "$RUNNER_TEMP/geo-parent")
+          blob=$(git hash-object -w .healthdata-geo/cache-v1.json)
+          tree=$(printf '100644 blob %s\tcache-v1.json\n' "$blob" | git mktree)
+          if [ -n "$parent" ] && [ "$(git rev-parse "$parent^{tree}")" = "$tree" ]; then
+            echo 'GEO SAVE: bez zmian'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          args=()
+          if [ -n "$parent" ]; then args=(-p "$parent"); fi
+          commit=$(git commit-tree "$tree" "${args[@]}" -m "HealthData geo memory: run $GITHUB_RUN_ID")
+          git push origin "$commit:refs/heads/$GEO_BRANCH"
+          echo "GEO SAVE OK: $GEO_BRANCH $commit"
+      - name: Archiwum testowe
+        if: github.ref == 'refs/heads/upgrade-v4'
         uses: actions/upload-artifact@v4
         with:
           name: HealthData-AI-Test
           path: site
           retention-days: 7
-
-      - name: Przygotowanie publikacji
+          if-no-files-found: error
+      - name: Artefakt GitHub Pages
         if: github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
-
   deploy:
     if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
-
     permissions:
       pages: write
       id-token: write
-
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
-
     steps:
-      - name: Publikacja HealthData AI
+      - name: Publikacja GitHub Pages
         uses: actions/deploy-pages@v4
         id: deploy
