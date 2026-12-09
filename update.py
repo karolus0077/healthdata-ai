@@ -1414,6 +1414,117 @@ def who_rows(code,now,countries=None):
  return rows
 
 
+# 5.0.1 — regionalny adapter, wyłącznie oficjalne dane.
+import datetime,json,math,time,urllib.request,urllib.parse,urllib.error
+RG_BASE='https://bdl.stat.gov.pl/api/v1/'
+RG_NFZ='https://apinfz.nfz.gov.pl/app-itl-api-pcus/'
+RG_REGION='052610000000'
+RG_NAMES={'buski','jędrzejowski','kazimierski','kielecki','konecki','opatowski','ostrowiecki','pińczowski','sandomierski','skarżyski','starachowicki','staszowski','włoszczowski','kielce'}
+# id: (subject, official n1, API unit id, display unit, category, lowest requested level)
+RG_SERIES={454186:('P3173','lekarze pracujący wg podstawowego miejsca pracy',26,'na 10 tys. ludności','Kadry medyczne',5),1204:('P1818','przychodnie ogółem',35,'obiekty','Przychodnie',5),63127:('P2452','szpitale',35,'obiekty','Szpitale',3),63129:('P2452','łóżka w szpitalach',1,'łóżka','Szpitale',3),10410:('P1799','domy pomocy społecznej',35,'obiekty','Zdrowie społeczne',5),10412:('P1799','miejsca (łącznie z filiami)',64,'miejsca','Zdrowie społeczne',5)}
+def rg_get(base,path,params=()):
+ url=base+path+('?' + urllib.parse.urlencode(params,doseq=True) if params else '')
+ for attempt in range(3):
+  try:
+   req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'Mozilla/5.0','Accept-Encoding':'identity'})
+   with urllib.request.urlopen(req,timeout=45) as r: payload=json.load(r)
+   time.sleep(.6)
+   if not isinstance(payload,dict): raise ValueError('Oczekiwano obiektu JSON: '+url)
+   return payload,url
+  except urllib.error.HTTPError as e:
+   msg=e.read(1500).decode('utf-8','replace')
+   if e.code not in (429,500,502,503,504) or attempt==2: raise RuntimeError(f'HTTP {e.code}: {url}: {msg}') from e
+   time.sleep(5*(attempt+1))
+  except (urllib.error.URLError,TimeoutError):
+   if attempt==2: raise
+   time.sleep(5*(attempt+1))
+def rg_gus(path,params=()):
+ return rg_get(RG_BASE,path,list(params)+[('format','json'),('lang','pl')])
+def rg_units():
+ region,_=rg_gus('units/'+RG_REGION)
+ if region.get('id')!=RG_REGION or region.get('level')!=3: raise ValueError('Niezgodny region GUS')
+ # Identyfikatory z rzeczywistego archiwum 4.1.2; każdy potwierdzany przez API.
+ units={}
+ for ident in ('052615301000','052615302000','052615303000','052615204000','052615205000','052615261000','052615306000','052615207000','052615308000','052615309000','052615210000','052615211000','052615312000','052615313000'):
+  x,_=rg_gus('units/'+ident)
+  if x.get('id')!=ident or x.get('level')!=5: raise ValueError('Niezgodny powiat '+ident)
+  units[ident]=x
+ def norm(n):
+  n=n.lower().strip().removeprefix('powiat ').removeprefix('m. ').removeprefix('miasto ')
+  return n
+ if len(units)!=14 or {norm(x['name']) for x in units.values()}!=RG_NAMES: raise ValueError('Niepotwierdzony komplet powiatów: '+str([(k,v['name']) for k,v in units.items()]))
+ print('GUS POWIATY OK',[(k,v['name']) for k,v in units.items()],flush=True)
+ return [region]+list(units.values())
+def rg_metadata():
+ for var,(subject,name,uid,unit,cat,level) in RG_SERIES.items():
+  m,_=rg_gus('variables/'+str(var))
+  if (m.get('id'),m.get('subjectId'),m.get('n1'),m.get('measureUnitId'))!=(var,subject,name,uid): raise ValueError('Zmiana definicji GUS '+str(var)+': '+str(m))
+  print('GUS META OK',var,subject,name,'API:',m.get('measureUnitName'),'prezentacja:',unit,flush=True)
+def rg_decode(d,url,area,ids,now,years):
+ if d.get('unitId')!=area['id'] or d.get('unitName')!=area['name']: raise ValueError('Niezgodna jednostka danych '+area['id'])
+ rows=[]; seen=set(); found=set()
+ for s in d['results']:
+  var=s['id']
+  if var not in ids or var in found: raise ValueError('Nieoczekiwana seria GUS')
+  found.add(var)
+  subject,name,uid,unit,cat,_=RG_SERIES[var]
+  if s.get('measureUnitId')!=uid: raise ValueError('Zmiana jednostki GUS '+str(var))
+  updated=datetime.date.fromisoformat(s['lastUpdate'][:10]).isoformat()
+  if updated>now[:10]: raise ValueError('Przyszła data aktualizacji GUS')
+  valid=0
+  for o in s['values']:
+   year=int(o['year']); v=o.get('val'); attr=str(o.get('attrId'))
+   if year not in years or (var,year) in seen: raise ValueError('Niezgodny rok lub duplikat')
+   seen.add((var,year))
+   if attr!='1' or v is None:
+    print('GUS POMINIĘTO',area['name'],var,year,'attr',attr,flush=True); continue
+   if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0 or (var!=454186 and v!=int(v)): raise ValueError('Niewłaściwa wartość GUS')
+   method=f'GUS BDL, {subject}, zmienna {var}; poziom {area["level"]}; attrId=1; CC BY 4.0; lastUpdate serii. '
+   if var==454186: method+='Podgrupa P3173: lekarze na 10 tys. ludności; API measureUnitId=26 (osoba), jednostka prezentacji wg tytułu podgrupy. '
+   if var==10412: method+='Miejsca w placówkach stacjonarnej pomocy społecznej, łącznie z filiami; nie tylko DPS. '
+   rows.append(dict(code=f'GUS:REG:{var}:L{area["level"]}',name=name.capitalize(),unit=unit,category=cat,country=area['name']+' ['+area['id']+']',year=year,value=v,source='GUS',url=url,updated=updated,fetched=now,flag='BDL attrId=1',method=method)); valid+=1
+  if not valid: raise ValueError('Brak poprawnych obserwacji '+str(var)+' '+area['name'])
+  print('GUS OK',area['name'],var,valid,'brakujące lata:',sorted(set(years)-{r['year'] for r in rows if r['code']==f'GUS:REG:{var}:L{area["level"]}'}),flush=True)
+ if found!=set(ids) or int(d['totalRecords'])!=len(found): raise ValueError('Niepełny zestaw zmiennych '+area['name'])
+ return rows
+def regional_rows(now):
+ units=rg_units(); rg_metadata(); rows=[]
+ years=list(range(2015,datetime.date.fromisoformat(now[:10]).year))
+ for area in units:
+  ids=[v for v,s in RG_SERIES.items() if area['level']<=s[-1]]
+  d,url=rg_gus('data/by-unit/'+area['id'],[('var-id',v) for v in ids]+[('year',y) for y in years]+[('page-size',100)])
+  rows.extend(rg_decode(d,url,area,ids,now,years))
+ if len({(r['code'],r['country'],r['year']) for r in rows})!=len(rows): raise ValueError('Duplikaty regionalne')
+ print('GUS REGIONALNY OK',len(rows),'obserwacji; 14 powiatów + region',flush=True)
+ return rows
+
+def rg_nfz_probe():
+ # Słownik i próbki, bez publikacji surowych danych i bez wyciągania wniosków z pustej listy.
+ def request(path,params):
+  d,url=rg_get(RG_NFZ,path,dict(params,**{'api-version':'1.4','format':'json','page':1,'limit':25}))
+  if not isinstance(d.get('data'),list) or not isinstance(d.get('meta',{}).get('count'),int): raise ValueError('Nieznany format NFZ '+url)
+  return d,url
+ total=0
+ # Kontrola zapytania bez nazwy świadczenia, niezależna od słownika.
+ for case in (1,2):
+  q,u=request('queues',{'province':'13','case':case})
+  print('NFZ KONTROLA BEZ NAZWY',case,'count',q['meta']['count'],'URL:',u,'PRÓBKA:',json.dumps(q['data'][:1],ensure_ascii=False),flush=True)
+ for term in ('KARDIO','NEURO','ORTOP','OKULIST','ENDOKRYN','REZONANS'):
+  d,url=request('benefits',{'name':term})
+  print('NFZ SŁOWNIK',term,'liczba:',d['meta']['count'],'URL:',url,'DANE:',json.dumps(d['data'],ensure_ascii=False),flush=True)
+  # Potwierdzone w diagnostyce /places: lista ciągów znaków. Inny format słownika wymaga osobnego sprawdzenia.
+  if d['meta']['count']>len(d['data']): print('NFZ UWAGA: tylko pierwsza strona słownika',flush=True)
+  names=[x for x in d['data'] if isinstance(x,str) and x.strip()]
+  if len(names)!=len(d['data']): print('NFZ NIEZNANA STRUKTURA SŁOWNIKA',term,flush=True); continue
+  for name in names[:3]:
+   for case in (1,2):
+    q,u=request('queues',{'province':'13','benefit':name,'case':case})
+    count=q['meta']['count']; total+=count
+    print('NFZ KOLEJKI',name,'case',case,'count',count,'URL:',u,'META:',json.dumps(q['meta'],ensure_ascii=False),'PRÓBKA:',json.dumps(q['data'][:1],ensure_ascii=False),flush=True)
+ print('NFZ KONIEC; suma liczników zapytań (nie liczba placówek):',total,flush=True)
+ if not total: print('NFZ NIEROZSTRZYGNIĘTE: brak niepustej próbki dla wybranych nazw',flush=True)
+
+
 def main():
  now=datetime.datetime.now(datetime.timezone.utc).isoformat(); rows=[]; logs=[]
  def run(code,fn):
@@ -1468,6 +1579,14 @@ def main():
  if any(x['status']!='OK' for x in logs[:7]): raise RuntimeError('Import podstawowy niepełny; zachowano poprzednią publikację')
  for code in WHO_SERIES: run("WHO:"+code,lambda code=code:who_rows(code,now))
  if not all(any(r['code']=='WHO:'+code for r in rows) for code in WHO_SERIES): raise RuntimeError('Niepełny pilot WHO; sprawdź logi')
+ # 5.0.1: ochrona wszystkich 2520 kluczy WHO potwierdzonych w teście lokalnym.
+ actual_who={(r['code'],r['country'],r['year']) for r in rows if r['source']=='WHO — GHO'}
+ expected_who={('WHO:'+c,n,y) for c in WHO_SERIES for n in COUNTRIES.values() for y in range(2000,2024)}
+ if not expected_who.issubset(actual_who): raise RuntimeError('Utrata pokrycia WHO 4.2.2')
+ check_baseline_412(rows)
+ regional=regional_rows(now)
+ rows.extend(regional)
+ logs.append(dict(code='GUS:REGIONAL:5.0.1',status='OK',count=len(regional),message='14 powiatów i region NUTS 2'))
  check_baseline_412(rows)
  rows.sort(key=lambda r:(r['code'],r['country'],r['year']))
  reports=[]
