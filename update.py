@@ -1597,6 +1597,130 @@ def check_baseline_501(rows):
  if len(actual)!=len(rows) or not expected.issubset(actual): raise RuntimeError("Utrata danych 5.0.1 lub duplikaty: "+str(len(expected-actual)))
  print("BASELINE 5.0.1 OK",len(expected),flush=True)
 
+# HealthData AI 5.2 — geokodowanie, bez zmiany tożsamości komórek NFZ.
+import json, math, datetime, time, urllib.request, urllib.parse, urllib.error, re, unicodedata, pathlib, os
+from collections import defaultdict, Counter
+GEO_UUG='https://services.gugik.gov.pl/uug/'
+GEO_CACHE=pathlib.Path('.healthdata-geo/cache-v1.json')
+def geo_norm(value):
+ return ' '.join(unicodedata.normalize('NFC',str(value or '')).upper().split())
+def geo_street(value):
+ return re.sub(r'^UL\.?\s+','',geo_norm(value))
+def geo_key(s):
+ return (geo_norm(s.get('teryt')),geo_norm(s.get('locality')),geo_street(s.get('address')))
+def geo_valid(p):
+ return isinstance(p,(list,tuple)) and len(p)==2 and all(type(x) in (int,float) and math.isfinite(x) for x in p) and 19.5<=p[0]<=22.1 and 49.8<=p[1]<=51.4
+def geo_split(address):
+ m=re.fullmatch(r'(.*?)\s*(\d+[A-Z]?(?:/\d+[A-Z]?)?)',address)
+ return (m[1].strip(),m[2]) if m else None
+
+def geo_2180(e,n):
+ # Odwrotna projekcja Transverse Mercator, GRS80 / EPSG:2180; x=easting, y=northing.
+ a=6378137.; f=1/298.257222101; e2=f*(2-f); ep=e2/(1-e2); k=.9993
+ M=(n+5300000)/k; mu=M/(a*(1-e2/4-3*e2**2/64-5*e2**3/256)); e1=(1-math.sqrt(1-e2))/(1+math.sqrt(1-e2))
+ p=mu+(3*e1/2-27*e1**3/32)*math.sin(2*mu)+(21*e1**2/16-55*e1**4/32)*math.sin(4*mu)+151*e1**3/96*math.sin(6*mu)+1097*e1**4/512*math.sin(8*mu)
+ N=a/math.sqrt(1-e2*math.sin(p)**2); R=a*(1-e2)/(1-e2*math.sin(p)**2)**1.5; T=math.tan(p)**2; C=ep*math.cos(p)**2; D=(e-500000)/(N*k)
+ lat=p-N*math.tan(p)/R*(D**2/2-(5+3*T+10*C-4*C*C-9*ep)*D**4/24+(61+90*T+298*C+45*T*T-252*ep-3*C*C)*D**6/720)
+ lon=math.radians(19)+(D-(1+2*T+C)*D**3/6+(5-2*C+28*T-3*C*C+8*ep+24*T*T)*D**5/120)/math.cos(p)
+ return [round(math.degrees(lon),7),round(math.degrees(lat),7)]
+def geo_point(wkt):
+ m=re.fullmatch(r'\s*(?:SRID=(2180|4326);)?POINT\s*\(\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)\s*',str(wkt),re.I)
+ if not m:return None
+ srid,x,y=m.groups(); x,y=float(x),float(y)
+ if srid=='4326':p=[x,y]
+ elif srid in (None,'2180') and 100000<x<900000 and 100000<y<900000:p=geo_2180(x,y)
+ else:return None
+ return p if geo_valid(p) else None
+
+def geo_candidates(payload):
+ if not isinstance(payload,dict) or 'results' not in payload:raise ValueError('Nieznany format UUG: '+str(payload)[:500])
+ r=payload['results']
+ if r is None:return []
+ if isinstance(r,dict):r=list(r.values())
+ if not isinstance(r,list) or any(not isinstance(x,dict) for x in r):raise ValueError('Nieznana lista wyników UUG')
+ return r
+
+def geo_match(payload,key):
+ # Tylko jawnie zgodne pola adresowe, TERYT i geometria. Nie usuwamy numerów lokali ani sufiksów.
+ t,city,addr=key; split=geo_split(addr)
+ if not split:return None
+ street,num=split; matches=[]
+ for r in geo_candidates(payload):
+  def pick(*names):
+   return next((r[n] for n in names if r.get(n) not in (None,'')),None)
+  rt=geo_norm(pick('teryt','terc','teryt_gminy')); rc=geo_norm(pick('city','locality','miejscowosc','miejscowość')); rs=geo_street(pick('street','ulica')); rn=geo_norm(pick('number','house_number','numer','numer_porzadkowy'))
+  if len(rt) not in (6,7) or rt!=t[:len(rt)] or rc!=city or rs!=street or rn!=num:continue
+  p=geo_point(pick('geometry_wkt'))
+  if p and p not in matches:matches.append(p)
+ return matches[0] if len(matches)==1 else None
+
+def geo_fetch(key):
+ t,c,a=key
+ query=(c+' '+a) if re.fullmatch(r'\d+[A-Z]?(?:/\d+[A-Z]?)?',a) else c+', '+a
+ url=GEO_UUG+'?'+urllib.parse.urlencode({'request':'GetAddress','address':query,'accuracy':'1','exact_number':'1'})
+ req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'HealthDataAI/5.2 (regional atlas)'})
+ with urllib.request.urlopen(req,timeout=15) as res:
+  if urllib.parse.urlsplit(res.geturl()).hostname!='services.gugik.gov.pl':raise ValueError('Przekierowanie poza GUGiK')
+  raw=res.read(1000001)
+ if len(raw)>1000000:raise ValueError('Za duża odpowiedź')
+ return json.loads(raw),url
+
+def geo_load_cache(path):
+ try:
+  d=json.loads(path.read_text(encoding='utf-8'));return d if isinstance(d,dict) else {}
+ except (OSError,ValueError):return {}
+def geo_save_cache(path,cache):
+ path.parent.mkdir(parents=True,exist_ok=True); tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(cache,ensure_ascii=False,allow_nan=False),encoding='utf-8');tmp.replace(path)
+def geo_enrich(registry,cache_path=GEO_CACHE,limit=60,fetch=geo_fetch,save=True):
+ groups=defaultdict(list)
+ for s in registry['sites']:groups[geo_key(s)].append(s)
+ cache=geo_load_cache(cache_path); counts=Counter(); errors=0
+ # NFZ współrzędne zachowane, lecz nie kopiowane automatycznie do innych komórek.
+ ordered=sorted(groups.items())
+ offset=(datetime.date.today().toordinal()*60)%max(1,len(ordered))
+ for key,sites in ordered[offset:]+ordered[:offset]:
+  if all(s.get('coordinates') for s in sites):continue
+  t,c,a=key
+  if not re.fullmatch(r'26\d{5}',t) or not c or not geo_split(a):counts['niepełny adres']+=1;continue
+  ck=json.dumps(key,ensure_ascii=False); rec=cache.get(ck); p=None
+  if isinstance(rec,dict) and rec.get('source')==GEO_UUG and geo_valid(rec.get('point')):
+   try:
+    age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(rec['checked'])).days
+    if 0<=age<180:p=rec['point'];counts['cache']+=1
+   except (ValueError,TypeError,KeyError):pass
+  # Ujemne dopasowanie ma krótki TTL, by nie blokować kolejnych adresów.
+  skip=False
+  if isinstance(rec,dict) and rec.get('source')==GEO_UUG and rec.get('status')=='no_match':
+   try:
+    skip=0<=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(rec['checked'])).days<7
+   except (ValueError,TypeError,KeyError):pass
+  if skip:counts['odroczone niedopasowania']+=1
+  if p is None and not skip and counts['zapytania']<limit and errors<3:
+   counts['zapytania']+=1
+   try:
+    payload,url=fetch(key);p=geo_match(payload,key)
+    if p:
+     rec={'point':p,'source':GEO_UUG,'url':url,'checked':datetime.datetime.now(datetime.timezone.utc).isoformat()};cache[ck]=rec;counts['potwierdzone']+=1
+     if save:geo_save_cache(cache_path,cache)
+    else:
+     counts['brak jednoznacznego dopasowania']+=1
+     cache[ck]={'status':'no_match','source':GEO_UUG,'checked':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+     if save:geo_save_cache(cache_path,cache)
+   except (OSError,ValueError,KeyError) as exc:
+    errors+=1;counts['błędy']+=1;print('UUG BŁĄD',key,str(exc),flush=True)
+   time.sleep(1)
+  if p:
+   for s in sites:
+    if s.get('coordinates') is None and s.get('coordinate_status')!='konflikt':
+     s['coordinates']=p;s['coordinate_status']='GUGiK: zgodny adres i TERYT';s['coordinate_evidence']=rec
+  elif counts['zapytania']>=limit or errors>=3:counts['pozostałe do sprawdzenia']+=1
+ features=[{'type':'Feature','geometry':{'type':'Point','coordinates':s['coordinates']},'properties':{'id':s['id'],'place':s['place'],'type_hint':s['type_hint'],'source':GEO_UUG if s.get('coordinate_evidence') else s['source'],'coordinate_status':s['coordinate_status']}} for s in registry['sites'] if geo_valid(s.get('coordinates'))]
+ registry['summary']['mapped']=len(features);registry['summary']['geo52']={'normalized_addresses':len(groups),**dict(counts)}
+ print('ATLAS PODSUMOWANIE',json.dumps(registry['summary'],ensure_ascii=False),flush=True)
+ return {'type':'FeatureCollection','features':features}
+
+ATLAS_HTML='<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Świętokrzyski Atlas Zdrowia</title><link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><style> *{box-sizing:border-box}body{margin:0;background:#f4f7fa;color:#152b40;font:15px system-ui}header{background:#123448;color:white;padding:22px}header a{color:white}main{max-width:1400px;margin:auto;padding:20px}h1{margin:8px 0}label{display:grid;gap:4px}select,input,button{padding:10px;border:1px solid #b9c9d4;border-radius:6px;background:white;color:#152b40;max-width:100%}#filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:12px 0}#map{height:55vh;min-height:320px;background:#dce5ec;border-radius:10px}.results{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}article{background:white;border:1px solid #dce5ec;padding:14px;border-radius:9px;overflow-wrap:anywhere}small{color:#536b7d}button{cursor:pointer}details{margin-top:8px}#status{padding:10px 0;font-weight:600}</style><header><a href="index.html">← Statystyki HealthData AI</a><h1>Świętokrzyski Atlas Zdrowia</h1><p>NFZ • miejsca udzielania świadczeń • dostępność społeczna</p></header><main><p>Rejestr NFZ ITL nie jest pełnym wykazem szpitali ani POZ. Klasyfikacja według nazw jest wstępna. Terminy i dostępność wymagają potwierdzenia w placówce.</p><div id="filters"><label>Szukaj<input id="search" placeholder="Nazwa lub adres"></label><label>Powiat<select id="county"><option value="">Wszystkie</option></select></label><label>Rodzaj miejsca<select id="kind"><option value="">Wszystkie</option><option>oddział/klinika</option><option>poradnia/przychodnia</option><option>inne/nieustalone</option></select></label><label>Świadczenie<select id="benefit"><option value="">Wszystkie</option></select></label><label>Kategoria<select id="category"><option value="">Obie</option><option value="1">Stabilny</option><option value="2">Pilny</option></select></label><label>Dostępność (deklaracja NFZ)<select id="access"><option value="">Dowolna</option><option value="ramp">Podjazd</option><option value="elevator">Winda</option><option value="toilet">Toaleta</option><option value="wheelchairs">Wózki</option><option value="car-park">Parking</option><option value="benefits-for-children">Leczenie dzieci</option></select></label></div><div id="status" role="status">Wczytywanie danych…</div><div id="map" aria-label="Mapa miejsc leczenia"></div><p><small>Źródła punktów: NFZ (niezweryfikowane) i GUGiK UUG (dopasowanie adresu). Brak punktu nie oznacza braku placówki. Podkład © OpenStreetMap contributors.</small></p><div id="list" class="results"></div><button id="more" hidden>Pokaż kolejne wyniki</button></main><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script><script>\n\'use strict\';const $=id=>document.getElementById(id);const el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n};let registry,bySite=new Map(),map,layer,visible=[],shown=60;const norm=x=>String(x??\'\').toLocaleLowerCase(\'pl\');const display=x=>x===null||x===undefined||x===\'\'?\'brak danych\':String(x);function option(id,v){const n=el(\'option\',v);n.value=v;$(id).append(n)}function card(s,qs){const a=el(\'article\',\'\');a.append(el(\'strong\',display(s.place)),el(\'p\',display(s.provider)),el(\'p\',`${display(s.address)}, ${display(s.locality)} • ${display(s.county)}`),el(\'small\',`Lokalizacja: ${display(s.coordinate_status)} • ${qs.length} rekordów świadczeń`));const d=el(\'details\',\'\');d.append(el(\'summary\',\'Świadczenia, terminy i dostępność\'));for(const q of qs){const st=q.statistics?.[\'provider-data\'];d.append(el(\'p\',`${display(q.benefit)} • ${q.case===1?\'stabilny\':\'pilny\'} • termin wg NFZ: ${display(q.dates?.date??q.dates?.pcus)} • stan na: ${display(q.dates?.[\'date-situation-as-at\'])} • średni okres (dni): ${display(st?.[\'average-period\'])} • oczekujący: ${display(st?.awaiting)} • okres statystyki: ${display(st?.update)} • rejestracja: ${display(q.registration_phone)} • podjazd: ${display(q.accessibility?.ramp)} • winda: ${display(q.accessibility?.elevator)} • toaleta: ${display(q.accessibility?.toilet)} • transport: ${display(q.accessibility?.[\'public-transport-lines\'])}`));}a.append(d);return a}function renderList(){const l=$(\'list\');l.replaceChildren(...visible.slice(0,shown).map(([s,q])=>card(s,q)));$(\'more\').hidden=shown>=visible.length}function refresh(){shown=60;visible=[];for(const s of registry.sites){if($(\'county\').value&&s.county!==$(\'county\').value||$(\'kind\').value&&s.type_hint!==$(\'kind\').value||!norm([s.place,s.provider,s.address,s.locality].join(\' \')).includes(norm($(\'search\').value)))continue;const qs=(bySite.get(s.id)||[]).filter(q=>(!$(\'benefit\').value||q.benefit===$(\'benefit\').value)&&(!$(\'category\').value||String(q.case)===$(\'category\').value)&&(!$(\'access\').value||q.accessibility?.[$(\'access\').value]===\'Y\'));if(qs.length)visible.push([s,qs])}const mapped=visible.filter(([s])=>Array.isArray(s.coordinates));$(\'status\').textContent=`Grupy miejsc: ${visible.length} • ze współrzędnymi: ${mapped.length} • stan danych: ${registry.fetched}`;if(layer){layer.clearLayers();const points=new Map();for(const [s,qs] of mapped){const k=s.coordinates.join(\',\');if(!points.has(k))points.set(k,[]);points.get(k).push([s,qs])}for(const group of points.values()){const [lon,lat]=group[0][0].coordinates;const popup=el(\'div\',\'\');popup.append(el(\'strong\',`${group.length} grup pod tym punktem`));for(const [s,qs] of group)popup.append(card(s,qs));L.circleMarker([lat,lon],{radius:Math.min(14,6+Math.sqrt(group.length)),color:\'#087f81\',fillOpacity:.75}).bindPopup(popup,{maxWidth:400,maxHeight:320}).addTo(layer)}}renderList()}$(\'more\').onclick=()=>{shown+=60;renderList()};fetch(\'medical-registry.json\').then(r=>{if(!r.ok)throw Error(r.status);return r.json()}).then(r=>{registry=r;for(const q of r.queues){if(!bySite.has(q.site_id))bySite.set(q.site_id,[]);bySite.get(q.site_id).push(q)}for(const v of [...new Set(r.sites.map(s=>s.county))].sort())if(v)option(\'county\',v);for(const v of [...new Set(r.queues.map(q=>q.benefit))].sort())if(v)option(\'benefit\',v);if(window.L){map=L.map(\'map\').setView([50.75,20.75],8);L.tileLayer(\'https://tile.openstreetmap.org/{z}/{x}/{y}.png\',{maxZoom:19,attribution:\'© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors\'}).addTo(map);layer=L.layerGroup().addTo(map)}else $(\'map\').textContent=\'Podkład mapy niedostępny; lista działa niezależnie.\';for(const id of [\'search\',\'county\',\'kind\',\'benefit\',\'category\',\'access\'])$(id).addEventListener(\'input\',refresh);refresh()}).catch(e=>{$(\'status\').textContent=\'Nie udało się wczytać rejestru: \'+e.message});</script></html>\n'
+
 def main():
  now=datetime.datetime.now(datetime.timezone.utc).isoformat(); rows=[]; logs=[]
  def run(code,fn):
@@ -1662,6 +1786,7 @@ def main():
  check_baseline_412(rows)
  check_baseline_501(rows)
  registry,geo=mr_import(now)
+ geo=geo_enrich(registry,limit=int(os.environ.get("HEALTHDATA_GEO_LIMIT","60")))
  rows.sort(key=lambda r:(r['code'],r['country'],r['year']))
  reports=[]
  for code in sorted({r['code'] for r in rows if r['source'] not in ('NFZ','WHO — GHO')}):
@@ -1674,5 +1799,10 @@ def main():
   w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
  (OUT/'medical-registry.json').write_text(json.dumps(registry,ensure_ascii=False),encoding='utf-8')
  (OUT/'medical-map.geojson').write_text(json.dumps(geo,ensure_ascii=False),encoding='utf-8')
+ (OUT/'atlas.html').write_text(ATLAS_HTML,encoding='utf-8')
+ index=OUT/'index.html'
+ if index.exists():
+  h=index.read_text(encoding='utf-8'); link='<div id="atlas52-link" style="padding:12px;background:#087f81;text-align:center"><a style="color:white;font-weight:bold" href="atlas.html">Świętokrzyski Atlas Zdrowia — otwórz mapę</a></div>'
+  if 'id="atlas52-link"' not in h:h=re.sub(r'(<body[^>]*>)',lambda m:m.group(1)+link,h,count=1,flags=re.I);index.write_text(h,encoding='utf-8')
  print('Pobrano',len(rows),'obserwacji')
 if __name__=='__main__': main()
